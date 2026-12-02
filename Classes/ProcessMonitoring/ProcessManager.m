@@ -125,6 +125,15 @@ static ProcessManager *sharedProcessManager = nil;
         self.permittedBSDProcesses = [NSMutableArray new];
     }
 
+    // Reset the full-path prohibited list. It isn't populated from config yet (config-driven
+    // path-based processes are planned for SEB 4.0); for now it is filled in at session start by
+    // -addAccessibilityAppsToProhibitedApplicationsList from TCC Accessibility path clients.
+    if (self.prohibitedExecutablePaths) {
+        [self.prohibitedExecutablePaths removeAllObjects];
+    } else {
+        self.prohibitedExecutablePaths = [NSMutableArray new];
+    }
+
     NSDictionary *prohibitedProcess;
         
     for (prohibitedProcess in _prohibitedProcesses) {

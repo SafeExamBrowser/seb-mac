@@ -244,20 +244,28 @@ import CocoaLumberjackSwift
     ///
     /// `systemDatabaseAvailable` is critical for security: the `kTCCServiceAccessibility` service
     /// lives ONLY in the system TCC database, so if that database could not be read the returned
-    /// `bundleIDs` set is INCOMPLETE and must NOT be treated as "no apps have the permission".
+    /// `bundleIDs` and `executablePaths` sets are INCOMPLETE and must NOT be treated as "no apps
+    /// have the permission".
+    ///
+    /// TCC records two kinds of clients: `bundleIDs` holds bundle-identifier clients (TCC
+    /// client_type = 0, i.e. apps); `executablePaths` holds path clients (client_type = 1, a
+    /// process with no bundle identifier, referenced by its absolute executable path).
     @objc public class AccessibilityPermissionQueryResult: NSObject {
         @objc public let bundleIDs: NSSet
+        @objc public let executablePaths: NSSet
         @objc public let systemDatabaseAvailable: Bool
 
-        init(bundleIDs: NSSet, systemDatabaseAvailable: Bool) {
+        init(bundleIDs: NSSet, executablePaths: NSSet, systemDatabaseAvailable: Bool) {
             self.bundleIDs = bundleIDs
+            self.executablePaths = executablePaths
             self.systemDatabaseAvailable = systemDatabaseAvailable
         }
     }
 
-    /// Queries both TCC databases for the bundle IDs granted Accessibility permission, and reports
-    /// whether the (authoritative) system database was actually readable. Requires Full Disk Access;
-    /// with FDA unavailable the system database can't be read and the result is flagged incomplete.
+    /// Queries both TCC databases for the clients granted Accessibility permission (bundle IDs and
+    /// path-based executables), and reports whether the (authoritative) system database was actually
+    /// readable. Requires Full Disk Access; with FDA unavailable the system database can't be read
+    /// and the result is flagged incomplete.
     @objc public class func accessibilityPermissionQuery() -> AccessibilityPermissionQueryResult {
         let tccPaths = [
             "/Library/Application Support/com.apple.TCC/TCC.db",
@@ -269,7 +277,8 @@ import CocoaLumberjackSwift
         // own open result is unreliable here (lazy open; access semantics differ across versions).
         let systemDatabaseAvailable = (fullDiskAccessProbe.status == .granted)
 
-        var result: Set<String> = []
+        var bundleIDs: Set<String> = []
+        var executablePaths: Set<String> = []
 
         for path in tccPaths {
             var db: OpaquePointer?
@@ -280,12 +289,14 @@ import CocoaLumberjackSwift
             }
             defer { sqlite3_close(db) }
 
-            // Try macOS 12+ schema (auth_value = 2); fall back to older schema (allowed = 1).
-            // sqlite3_prepare_v2 returns an error if the referenced column doesn't exist,
-            // so whichever query compiles successfully is the right one for this OS version.
+            // Select client_type too and bucket by it, so path-based clients (client_type = 1) are
+            // captured alongside bundle-ID clients (client_type = 0). Try macOS 12+ schema
+            // (auth_value = 2); fall back to older schema (allowed = 1). sqlite3_prepare_v2 returns
+            // an error if the referenced column doesn't exist, so whichever query compiles
+            // successfully is the right one for this OS version.
             let queries = [
-                "SELECT client FROM access WHERE service = 'kTCCServiceAccessibility' AND client_type = 0 AND auth_value = 2",
-                "SELECT client FROM access WHERE service = 'kTCCServiceAccessibility' AND client_type = 0 AND allowed = 1"
+                "SELECT client, client_type FROM access WHERE service = 'kTCCServiceAccessibility' AND auth_value = 2",
+                "SELECT client, client_type FROM access WHERE service = 'kTCCServiceAccessibility' AND allowed = 1"
             ]
             for query in queries {
                 var stmt: OpaquePointer?
@@ -295,8 +306,12 @@ import CocoaLumberjackSwift
                 }
                 defer { sqlite3_finalize(stmt) }
                 while sqlite3_step(stmt) == SQLITE_ROW {
-                    if let cString = sqlite3_column_text(stmt, 0) {
-                        result.insert(String(cString: cString))
+                    guard let cString = sqlite3_column_text(stmt, 0) else { continue }
+                    let client = String(cString: cString)
+                    switch sqlite3_column_int(stmt, 1) {
+                    case 0: bundleIDs.insert(client)        // bundle identifier
+                    case 1: executablePaths.insert(client)  // absolute executable path
+                    default: break
                     }
                 }
                 break // Stop after the first query that compiles successfully
@@ -305,9 +320,10 @@ import CocoaLumberjackSwift
 
         // Exclude SEB itself — it legitimately holds Accessibility permission
         // and must never appear in its own prohibited list.
-        result.remove(Bundle.main.bundleIdentifier ?? "")
+        bundleIDs.remove(Bundle.main.bundleIdentifier ?? "")
 
-        return AccessibilityPermissionQueryResult(bundleIDs: result as NSSet,
+        return AccessibilityPermissionQueryResult(bundleIDs: bundleIDs as NSSet,
+                                                  executablePaths: executablePaths as NSSet,
                                                   systemDatabaseAvailable: systemDatabaseAvailable)
     }
 

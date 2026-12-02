@@ -42,6 +42,11 @@
 @property (strong, nonatomic) NSMutableArray *permittedApplications;
 @property (strong, nonatomic) NSMutableArray *prohibitedBSDProcesses;
 @property (strong, nonatomic) NSMutableArray *permittedBSDProcesses;
+// Prohibited executables matched by their full (absolute) path rather than by bundle ID or BSD
+// process name. Populated at session start from non-bundle-ID processes that hold Accessibility
+// permission (TCC path clients, client_type = 1); config-driven path-based processes are planned
+// for SEB 4.0.
+@property (strong, nonatomic) NSMutableArray *prohibitedExecutablePaths;
 @property(readwrite) BOOL isAACActive;
 
 + (ProcessManager *) sharedProcessManager;

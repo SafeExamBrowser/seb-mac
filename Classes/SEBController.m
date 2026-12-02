@@ -3085,8 +3085,9 @@ static NSString * const kSEBWiFiKeychainService = @"org.safeexambrowser.SEB.wifi
         return;
     }
     NSSet *accessibilityBundleIDs = queryResult.bundleIDs;
-    if (accessibilityBundleIDs.count == 0) {
-        DDLogDebug(@"%s: No apps with Accessibility permission found", __FUNCTION__);
+    NSSet *accessibilityExecutablePaths = queryResult.executablePaths;
+    if (accessibilityBundleIDs.count == 0 && accessibilityExecutablePaths.count == 0) {
+        DDLogDebug(@"%s: No apps or executables with Accessibility permission found", __FUNCTION__);
         return;
     }
     // Collect bundle IDs of permitted processes that are allowed to have Accessibility permission
@@ -3116,13 +3117,32 @@ static NSString * const kSEBWiFiKeychainService = @"org.safeexambrowser.SEB.wifi
             [prohibitedApplications addObject:bundleID];
         }
     }
+
+    // Path-based Accessibility grants (TCC client_type = 1): a process with no bundle identifier
+    // that holds Accessibility permission, which could be misused to control the exam. These never
+    // surface as prohibited *applications* (no bundle ID), so route them into
+    // prohibitedExecutablePaths, matched by exact full path during termination. Path-based
+    // permittedProcesses exemptions are planned for SEB 4.0 (the AEAssessmentBinaryExecutable AAC
+    // API is macOS 27+); until then every path-attributed Accessibility grant is treated as
+    // prohibited.
+    NSMutableArray *prohibitedExecutablePaths = [ProcessManager sharedProcessManager].prohibitedExecutablePaths;
+    for (NSString *rawExecutablePath in accessibilityExecutablePaths) {
+        NSString *executablePath = rawExecutablePath.stringByStandardizingPath;
+        if (executablePath.length > 0 &&
+            ![prohibitedExecutablePaths containsObject:executablePath]) {
+            DDLogInfo(@"%s: Executable with Accessibility permission (path client) added to prohibited executable paths: %@", __FUNCTION__, executablePath);
+            [prohibitedExecutablePaths addObject:executablePath];
+        }
+    }
+    if (accessibilityExecutablePaths.count > 0) {
+        DDLogWarn(@"%s: Detected %lu non-bundle-ID executable(s) with Accessibility permission attributed by path (TCC client_type = 1); these will be terminated during the exam session.", __FUNCTION__, (unsigned long)accessibilityExecutablePaths.count);
+    }
 }
 
 
-/// Force-terminates all currently running apps that have Accessibility permission
-/// and appear in the prohibited applications list (i.e., not covered by allowAccessibility).
-/// Called after Full Disk Access is granted, to catch any apps missed during the initial
-/// terminateApplications pass.
+/// Force-terminates all currently running apps and executables that have Accessibility permission
+/// and appear in the prohibited lists (i.e., not covered by allowAccessibility). Called after Full
+/// Disk Access is granted, to catch any missed during the initial terminateApplications pass.
 - (void) terminateRunningAccessibilityProhibitedApps
 {
     AccessibilityPermissionQueryResult *queryResult = [AccessibilityFeaturesManager accessibilityPermissionQuery];
@@ -3131,7 +3151,7 @@ static NSString * const kSEBWiFiKeychainService = @"org.safeexambrowser.SEB.wifi
         return;
     }
     NSSet *accessibilityBundleIDs = queryResult.bundleIDs;
-    if (accessibilityBundleIDs.count == 0) {
+    if (accessibilityBundleIDs.count == 0 && queryResult.executablePaths.count == 0) {
         return;
     }
     NSArray *prohibitedApplications = [ProcessManager sharedProcessManager].prohibitedApplications;
@@ -3143,6 +3163,21 @@ static NSString * const kSEBWiFiKeychainService = @"org.safeexambrowser.SEB.wifi
             DDLogInfo(@"%s: Force terminating running app with Accessibility permission: %@ (%@)",
                       __FUNCTION__, app.localizedName ?: bundleID, bundleID);
             [self killApplication:app];
+        }
+    }
+    // Path clients (client_type = 1, non-bundle-ID executables) are not NSRunningApplications, so
+    // scan the BSD process list and force-terminate any whose full path is prohibited.
+    NSArray *prohibitedExecutablePaths = [ProcessManager sharedProcessManager].prohibitedExecutablePaths;
+    if (prohibitedExecutablePaths.count != 0) {
+        for (NSDictionary *process in [self getProcessArray]) {
+            pid_t processPID = [process[@"PID"] intValue];
+            NSString *runningExecutablePath = [ProcessManager getExecutablePathForPID:processPID].stringByStandardizingPath;
+            if (runningExecutablePath.length > 0 &&
+                [prohibitedExecutablePaths containsObject:runningExecutablePath]) {
+                DDLogInfo(@"%s: Force terminating running executable with Accessibility permission: %@ (PID %d)",
+                          __FUNCTION__, runningExecutablePath, processPID);
+                [self killProcessWithPID:processPID];
+            }
         }
     }
 }
@@ -3221,10 +3256,28 @@ static NSString * const kSEBWiFiKeychainService = @"org.safeexambrowser.SEB.wifi
                 } else {
                     [runningProcesses addObject:process];
                 }
+            } else {
+                // Full-path match for path-attributed prohibited executables (non-bundle-ID
+                // processes that hold Accessibility permission). prohibitedExecutablePaths is
+                // normally empty, so a path is resolved only when there is something to match.
+                NSArray *prohibitedExecutablePaths = [ProcessManager sharedProcessManager].prohibitedExecutablePaths;
+                if (prohibitedExecutablePaths.count != 0) {
+                    NSString *runningExecutablePath = [ProcessManager getExecutablePathForPID:processPID].stringByStandardizingPath;
+                    if (runningExecutablePath.length > 0 &&
+                        [prohibitedExecutablePaths containsObject:runningExecutablePath]) {
+                        DDLogInfo(@"This not allowed executable (matched by path) is running and has to be terminated before %@ the exam session: %@", starting ? @"starting" : @"ending", runningExecutablePath);
+                        if (![NSRunningApplication killProcessWithPID:processPID error:nil]) {
+                            [runningProcesses addObject:process];
+                        } else if (starting) {
+                            // Add the executable's file URL, so we can restart it when exiting SEB
+                            [_terminatedProcessesExecutableURLs addObject:[NSURL fileURLWithPath:runningExecutablePath isDirectory:NO]];
+                        }
+                    }
+                }
             }
         }
     }
-    
+
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
         // Check if all prohibited processes did terminate and otherwise prompt the user
         if (runningApplications.count + runningProcesses.count > 0) {
@@ -4982,7 +5035,23 @@ static int GetBSDProcessList(kinfo_proc **procList, size_t *procCount)
             }
         }
     }
-    
+
+    // Check for prohibited executables matched by full path (non-bundle-ID processes that hold
+    // Accessibility permission). prohibitedExecutablePaths is normally empty (populated only when
+    // the TCC Accessibility query found path-attributed grants), so skip the per-PID path
+    // resolution unless there is something to match.
+    NSArray *prohibitedExecutablePaths = [ProcessManager sharedProcessManager].prohibitedExecutablePaths.copy;
+    if (prohibitedExecutablePaths.count > 0) {
+        for (NSDictionary *runningProcess in allRunningProcesses) {
+            NSNumber *PID = [runningProcess objectForKey:@"PID"];
+            NSString *runningExecutablePath = [ProcessManager getExecutablePathForPID:PID.intValue].stringByStandardizingPath;
+            if (runningExecutablePath.length > 0 &&
+                [prohibitedExecutablePaths containsObject:runningExecutablePath]) {
+                [self killProcessWithPID:PID.intValue];
+            }
+        }
+    }
+
     lastTimeProcessCheck = [NSDate date];
     checkingRunningProcesses = NO;
 }
